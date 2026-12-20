@@ -21,28 +21,29 @@
 package takip.assistant
 
 import android.Manifest
+import android.view.WindowManager
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import android.app.Activity
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Base64
 import androidx.activity.ComponentActivity
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -125,7 +126,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -147,13 +147,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
-import java.security.SecureRandom
+import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
@@ -161,12 +159,7 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.UUID
-import javax.crypto.Cipher
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.roundToInt
 
 val LightPrimary = Color(0xFF2860E1)
 val LightBackground = Color(0xFFF7F9FC)
@@ -365,7 +358,7 @@ data class SavingsEntry(
 
 data class CounterEntry(
     val id: String = UUID.randomUUID().toString(),
-    val amount: Long,
+    val amount: BigDecimal,
     val date: LocalDate = LocalDate.now(),
     val time: String = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
 )
@@ -375,7 +368,7 @@ data class CounterItem(
     val title: String,
     val entries: List<CounterEntry> = emptyList()
 ) {
-    val total: Long get() = entries.sumOf { it.amount }
+    val total: BigDecimal get() = entries.fold(BigDecimal.ZERO) { sum, entry -> sum + entry.amount }
 }
 
 data class CounterGroup(
@@ -509,40 +502,8 @@ object StorageManager {
     }
 
     fun saveDiaryEntries(context: Context, entries: List<DiaryEntry>) {
-        val array = JSONArray()
-        entries.forEach { e ->
-            val obj = JSONObject()
-            obj.put("id", e.id)
-            obj.put("date", e.date.toString())
-            obj.put("cipherText", e.cipherText)
-            obj.put("iv", e.iv)
-            array.put(obj)
-        }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString("diary_data", array.toString())
-            .apply()
-    }
-
-    fun loadDiaryEntries(context: Context): List<DiaryEntry> {
-        val jsonStr = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString("diary_data", null) ?: return emptyList()
-        val list = mutableListOf<DiaryEntry>()
-        try {
-            val array = JSONArray(jsonStr)
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                list.add(
-                    DiaryEntry(
-                        id = obj.getString("id"),
-                        date = LocalDate.parse(obj.getString("date")),
-                        cipherText = obj.getString("cipherText"),
-                        iv = obj.getString("iv")
-                    )
-                )
-            }
-        } catch (_: Exception) {}
-        return list
+            .commitChecked(mapOf(DiaryVault.DATA to DiaryVault.serialize(entries)))
     }
 
     fun saveWaterLogs(context: Context, logs: List<WaterLog>) {
@@ -628,7 +589,7 @@ object StorageManager {
                 val itemJson = JSONObject().put("id", item.id).put("title", item.title)
                 val entries = JSONArray()
                 item.entries.forEach { entry ->
-                    entries.put(JSONObject().put("id", entry.id).put("amount", entry.amount)
+                    entries.put(JSONObject().put("id", entry.id).put("amount", entry.amount.toPlainString())
                         .put("date", entry.date.toString()).put("time", entry.time))
                 }
                 itemJson.put("entries", entries)
@@ -659,7 +620,7 @@ object StorageManager {
                         val entry = entryArray.getJSONObject(k)
                         entries.add(CounterEntry(
                             id = entry.optString("id", UUID.randomUUID().toString()),
-                            amount = entry.optLong("amount", 0L),
+                            amount = requireNotNull(parseCounterAmount(entry.get("amount").toString())),
                             date = LocalDate.parse(entry.optString("date", LocalDate.now().toString())),
                             time = entry.optString("time", "")
                         ))
@@ -672,91 +633,6 @@ object StorageManager {
             }
             result
         } catch (_: Exception) { emptyList() }
-    }
-}
-object BackupManager {
-    private const val FORMAT = "takip_assistant_backup"
-    private const val PREFS = "takip_assistant_storage"
-
-    fun export(context: Context): String {
-        val allPrefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all
-        val values = JSONObject()
-        allPrefs.forEach { (key, value) ->
-            val encoded = JSONObject()
-            when (value) {
-                is String -> encoded.put("type", "string").put("value", value)
-                is Boolean -> encoded.put("type", "boolean").put("value", value)
-                is Int -> encoded.put("type", "int").put("value", value)
-                is Long -> encoded.put("type", "long").put("value", value)
-                is Float -> encoded.put("type", "float").put("value", value.toDouble())
-                is Set<*> -> encoded.put("type", "string_set").put("value", JSONArray(value.map { it.toString() }))
-            }
-            if (encoded.has("type")) values.put(key, encoded)
-        }
-        return JSONObject().put("format", FORMAT).put("version", 1)
-            .put("exported_at", java.time.Instant.now().toString())
-            .put("preferences", values).toString(2)
-    }
-
-    fun import(context: Context, raw: String) {
-        val root = JSONObject(raw)
-        require(root.optString("format") == FORMAT) { "invalid backup format" }
-        require(root.optInt("version", 0) == 1) { "unsupported backup version" }
-        val values = root.getJSONObject("preferences")
-        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear()
-        val keys = values.keys()
-        while (keys.hasNext()) {
-            val key = keys.next()
-            val item = values.getJSONObject(key)
-            when (item.getString("type")) {
-                "string" -> editor.putString(key, item.optString("value"))
-                "boolean" -> editor.putBoolean(key, item.getBoolean("value"))
-                "int" -> editor.putInt(key, item.getInt("value"))
-                "long" -> editor.putLong(key, item.getLong("value"))
-                "float" -> editor.putFloat(key, item.getDouble("value").toFloat())
-                "string_set" -> {
-                    val array = item.getJSONArray("value")
-                    val set = (0 until array.length()).map { array.getString(it) }.toSet()
-                    editor.putStringSet(key, set)
-                }
-            }
-        }
-        check(editor.commit()) { "could not restore backup" }
-    }
-}
-
-
-
-object CryptoHelper {
-    private const val ITERATIONS = 10000
-    private const val KEY_LENGTH = 256
-    private const val GCM_TAG_LENGTH = 128
-
-    fun deriveKey(pin: String, salt: ByteArray): SecretKeySpec {
-        val spec = PBEKeySpec(pin.toCharArray(), salt, ITERATIONS, KEY_LENGTH)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val keyBytes = factory.generateSecret(spec).encoded
-        return SecretKeySpec(keyBytes, "AES")
-    }
-
-    fun encrypt(plainText: String, secretKey: SecretKeySpec): Pair<String, String> {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val iv = ByteArray(12)
-        SecureRandom().nextBytes(iv)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH, iv))
-        val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-        return Pair(
-            Base64.encodeToString(cipherBytes, Base64.NO_WRAP),
-            Base64.encodeToString(iv, Base64.NO_WRAP)
-        )
-    }
-
-    fun decrypt(cipherText: String, iv: String, secretKey: SecretKeySpec): String {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val cipherBytes = Base64.decode(cipherText, Base64.NO_WRAP)
-        val ivBytes = Base64.decode(iv, Base64.NO_WRAP)
-        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH, ivBytes))
-        return String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
     }
 }
 
@@ -856,22 +732,17 @@ fun MainAppScreen(
     var itemGroupForNewItem by remember { mutableStateOf<String?>(null) }
     var activeCounterTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var isBackupDialogOpen by remember { mutableStateOf(false) }
-    var pendingBackupJson by remember { mutableStateOf("") }
-    val exportBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) try { context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(pendingBackupJson) } ?: error("destination") ; Toast.makeText(context, tr("backup_exported"), Toast.LENGTH_LONG).show() } catch (_: Exception) { Toast.makeText(context, tr("backup_error"), Toast.LENGTH_LONG).show() }
+    val diary = rememberDiarySession(sharedPrefs)
+    val sensitive = selectedTab == 2 || isBackupDialogOpen
+    DisposableEffect(sensitive, context) {
+        val window = (context as? Activity)?.window
+        if (sensitive) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { if (sensitive) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
-    val importBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) try { val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: error("empty backup"); BackupManager.import(context, raw); Toast.makeText(context, tr("backup_imported"), Toast.LENGTH_LONG).show(); (context as? Activity)?.recreate() } catch (_: Exception) { Toast.makeText(context, tr("backup_error"), Toast.LENGTH_LONG).show() }
-    }
-
 
     val routines = remember { mutableStateListOf<Routine>().apply { addAll(StorageManager.loadRoutines(context)) } }
     val notes = remember { mutableStateListOf<Note>().apply { addAll(StorageManager.loadNotes(context)) } }
-    val diaryEntries = remember { mutableStateListOf<DiaryEntry>().apply { addAll(StorageManager.loadDiaryEntries(context)) } }
-    var diaryKey by remember { mutableStateOf<SecretKeySpec?>(null) }
-    var diarySaltBase64 by remember { mutableStateOf(sharedPrefs.getString("diary_salt", null)) }
-    var diaryPinHash by remember { mutableStateOf(sharedPrefs.getString("diary_pinhash", null)) }
-
+    val diaryEntries = diary.entries
     val waterLogs = remember { mutableStateListOf<WaterLog>().apply { addAll(StorageManager.loadWaterLogs(context)) } }
     var waterGoal by remember { mutableIntStateOf(sharedPrefs.getInt("water_goal", 2500)) }
 
@@ -887,7 +758,6 @@ fun MainAppScreen(
     var isWaterGoalSheetOpen by remember { mutableStateOf(false) }
     var isSavingsSettingsSheetOpen by remember { mutableStateOf(false) }
     var isAddSavingsSheetOpen by remember { mutableStateOf(false) }
-    var isChangePinSheetOpen by remember { mutableStateOf(false) }
     var selectedCalendarDay by remember { mutableStateOf<LocalDate?>(null) }
 
     Surface(
@@ -924,51 +794,48 @@ fun MainAppScreen(
                         onNoteClick = { activeNoteEditor = it },
                         tr = ::tr
                     )
-                    2 -> DiaryScreen(
-                        entries = diaryEntries,
-                        diaryKey = diaryKey,
-                        hasPinConfigured = diaryPinHash != null,
-                        onConfigurePin = { pin ->
-                            val salt = ByteArray(16).apply { SecureRandom().nextBytes(this) }
-                            val saltStr = Base64.encodeToString(salt, Base64.NO_WRAP)
-                            val key = CryptoHelper.deriveKey(pin, salt)
-                            val pinHash = Base64.encodeToString(key.encoded, Base64.NO_WRAP)
-                            sharedPrefs.edit()
-                                .putString("diary_salt", saltStr)
-                                .putString("diary_pinhash", pinHash)
-                                .apply()
-                            diarySaltBase64 = saltStr
-                            diaryPinHash = pinHash
-                            diaryKey = key
-                        },
-                        onUnlock = { pin ->
-                            val salt = Base64.decode(diarySaltBase64, Base64.NO_WRAP)
-                            val key = CryptoHelper.deriveKey(pin, salt)
-                            val computedHash = Base64.encodeToString(key.encoded, Base64.NO_WRAP)
-                            if (computedHash == diaryPinHash) {
-                                diaryKey = key
-                                true
-                            } else {
-                                false
+                    2 -> key(diary.generation) {
+                        when {
+                            diary.busy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
                             }
-                        },
-                        onLock = { diaryKey = null },
-                        onOpenChangePin = { isChangePinSheetOpen = true },
-                        onAddEntry = { text ->
-                            diaryKey?.let { key ->
-                                val (ct, iv) = CryptoHelper.encrypt(text, key)
-                                diaryEntries.add(0, DiaryEntry(cipherText = ct, iv = iv))
-                                StorageManager.saveDiaryEntries(context, diaryEntries)
-                            }
-                        },
-                        onDeleteEntry = { entry ->
-                            pendingDeleteAction = {
-                                diaryEntries.remove(entry)
-                                StorageManager.saveDiaryEntries(context, diaryEntries)
-                            }
-                        },
-                        tr = ::tr
-                    )
+                            !diary.ready -> Text(tr("diary_error"), modifier = Modifier.padding(24.dp))
+                            else -> DiaryScreen(
+                                entries = diary.entries,
+                                diaryKey = diary.key,
+                                hasPinConfigured = diary.configured,
+                                onPinComplete = { diary.submit(it, ::tr) },
+                                onLock = diary::lock,
+                                onOpenChangePin = { diary.changingPin = true },
+                                onAddEntry = { text ->
+                                    val currentKey = diary.key
+                                    if (currentKey == null) false else try {
+                                        val entry = DiaryVault.createEntry(text, currentKey)
+                                        StorageManager.saveDiaryEntries(context, listOf(entry) + diary.entries)
+                                        diary.entries.add(0, entry)
+                                        true
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, tr("diary_error"), Toast.LENGTH_LONG).show()
+                                        false
+                                    }
+                                },
+                                onDeleteEntry = { entry ->
+                                    val session = diary.generation
+                                    pendingDeleteAction = {
+                                        if (diary.key != null && diary.generation == session) {
+                                            try {
+                                                StorageManager.saveDiaryEntries(context, diary.entries - entry)
+                                                diary.entries.remove(entry)
+                                            } catch (_: Exception) {
+                                                Toast.makeText(context, tr("diary_error"), Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                },
+                                tr = ::tr
+                            )
+                        }
+                    }
                     3 -> WaterScreen(
                         waterLogs = waterLogs,
                         goal = waterGoal,
@@ -1076,15 +943,49 @@ fun MainAppScreen(
 
             BottomNavigationBar(
                 selectedTab = selectedTab,
-                onTabSelect = { selectedTab = it },
+                onTabSelect = {
+                    if (selectedTab == 2 && it != 2) diary.lock()
+                    selectedTab = it
+                },
                 modifier = Modifier.navigationBarsPadding()
             )
         }
 
         if (isNewCounterGroupSheetOpen) CounterNameBottomSheet(title = tr("counter_new_group"), label = tr("counter_group_name"), onDismiss = { isNewCounterGroupSheetOpen = false }, onSave = { name -> counterGroups.add(0, CounterGroup(title = name)); StorageManager.saveCounterGroups(context, counterGroups); isNewCounterGroupSheetOpen = false }, tr = ::tr)
         itemGroupForNewItem?.let { groupId -> CounterNameBottomSheet(title = tr("counter_new_item"), label = tr("counter_item_name"), onDismiss = { itemGroupForNewItem = null }, onSave = { name -> val i = counterGroups.indexOfFirst { it.id == groupId }; if (i >= 0) { counterGroups[i] = counterGroups[i].copy(items = counterGroups[i].items + CounterItem(title = name)); StorageManager.saveCounterGroups(context, counterGroups) }; itemGroupForNewItem = null }, tr = ::tr) }
-        activeCounterTarget?.let { (groupId, itemId) -> val group = counterGroups.firstOrNull { it.id == groupId }; val item = group?.items?.firstOrNull { it.id == itemId }; if (item != null) CounterAmountBottomSheet(item = item, onDismiss = { activeCounterTarget = null }, onDeleteEntry = { entryId -> val i = counterGroups.indexOfFirst { it.id == groupId }; if (i >= 0) { val g = counterGroups[i]; counterGroups[i] = g.copy(items = g.items.map { if (it.id == itemId) it.copy(entries = it.entries.filterNot { e -> e.id == entryId }) else it }); StorageManager.saveCounterGroups(context, counterGroups) } }, onAdd = { amount -> val i = counterGroups.indexOfFirst { it.id == groupId }; if (i >= 0) { val g = counterGroups[i]; counterGroups[i] = g.copy(items = g.items.map { if (it.id == itemId) it.copy(entries = listOf(CounterEntry(amount = amount)) + it.entries) else it }); StorageManager.saveCounterGroups(context, counterGroups) }; activeCounterTarget = null }, tr = ::tr) }
-        if (isBackupDialogOpen) AlertDialog(onDismissRequest = { isBackupDialogOpen = false }, title = { Text(tr("backup_title"), fontWeight = FontWeight.Bold) }, text = { Text(tr("backup_description")) }, confirmButton = { TextButton(onClick = { pendingBackupJson = BackupManager.export(context); isBackupDialogOpen = false; exportBackupLauncher.launch("takip-backup.json") }) { Text(tr("backup_export")) } }, dismissButton = { Row { TextButton(onClick = { isBackupDialogOpen = false; importBackupLauncher.launch(arrayOf("application/json", "text/*")) }) { Text(tr("backup_import")) }; TextButton(onClick = { isBackupDialogOpen = false }) { Text(tr("common_cancel")) } } })
+        activeCounterTarget?.let { (groupId, itemId) ->
+            val group = counterGroups.firstOrNull { it.id == groupId }
+            val item = group?.items?.firstOrNull { it.id == itemId }
+            if (item != null) {
+                fun editEntries(update: (List<CounterEntry>) -> List<CounterEntry>) {
+                    if (activeCounterTarget != (groupId to itemId)) return
+                    val index = counterGroups.indexOfFirst { it.id == groupId }
+                    if (index < 0) return
+                    val current = counterGroups[index]
+                    counterGroups[index] = current.copy(items = current.items.map {
+                        if (it.id == itemId) it.copy(entries = update(it.entries)) else it
+                    })
+                    StorageManager.saveCounterGroups(context, counterGroups)
+                }
+                CounterAmountBottomSheet(
+                    item = item,
+                    onDismiss = { activeCounterTarget = null },
+                    onDeleteEntry = { id -> editEntries { entries -> entries.filterNot { it.id == id } } },
+                    onAdd = { amount ->
+                        editEntries { listOf(CounterEntry(amount = amount)) + it }
+                        activeCounterTarget = null
+                    },
+                    tr = ::tr
+                )
+            }
+        }
+        BackupDialogs(
+            visible = isBackupDialogOpen,
+            close = { isBackupDialogOpen = false },
+            prefs = sharedPrefs,
+            diary = diary,
+            tr = ::tr
+        )
 
         activeRoutineDetail?.let { routine ->
             RoutineDetailBottomSheet(
@@ -1232,42 +1133,10 @@ fun MainAppScreen(
             )
         }
 
-        if (isChangePinSheetOpen) {
+        if (diary.changingPin && diary.key != null && !diary.busy) {
             ChangePinBottomSheet(
-                onDismiss = { isChangePinSheetOpen = false },
-                onChangePin = { newPin ->
-                    diaryKey?.let { oldKey ->
-                        val decryptedList = diaryEntries.map { entry ->
-                            val text = try {
-                                CryptoHelper.decrypt(entry.cipherText, entry.iv, oldKey)
-                            } catch (_: Exception) { "" }
-                            Pair(entry.date, text)
-                        }
-                        val newSalt = ByteArray(16).apply { SecureRandom().nextBytes(this) }
-                        val newSaltStr = Base64.encodeToString(newSalt, Base64.NO_WRAP)
-                        val newKey = CryptoHelper.deriveKey(newPin, newSalt)
-                        val newPinHash = Base64.encodeToString(newKey.encoded, Base64.NO_WRAP)
-
-                        val reEncryptedEntries = decryptedList.map { (date, text) ->
-                            val (ct, iv) = CryptoHelper.encrypt(text, newKey)
-                            DiaryEntry(date = date, cipherText = ct, iv = iv)
-                        }
-
-                        diaryEntries.clear()
-                        diaryEntries.addAll(reEncryptedEntries)
-                        StorageManager.saveDiaryEntries(context, diaryEntries)
-
-                        sharedPrefs.edit()
-                            .putString("diary_salt", newSaltStr)
-                            .putString("diary_pinhash", newPinHash)
-                            .apply()
-
-                        diarySaltBase64 = newSaltStr
-                        diaryPinHash = newPinHash
-                        diaryKey = newKey
-                    }
-                    isChangePinSheetOpen = false
-                },
+                onDismiss = { diary.changingPin = false },
+                onChangePin = { current, next -> diary.submit(current, ::tr, next) },
                 tr = ::tr
             )
         }
@@ -1628,6 +1497,8 @@ fun RoutineDetailBottomSheet(
             ) {
                 Text(
                     text = routine.title,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1644,11 +1515,11 @@ fun RoutineDetailBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f, fill = false)
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                routine.items.forEach { item ->
+                items(routine.items, key = { it.id }) { item ->
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1771,6 +1642,15 @@ fun NewRoutineBottomSheet(
     var isDatePickerOpen by remember { mutableStateOf(false) }
 
     val items = remember { mutableStateListOf("", "") }
+    val formScroll = rememberScrollState()
+    var revealLastItem by remember { mutableStateOf(false) }
+    LaunchedEffect(items.size) {
+        if (revealLastItem) {
+            androidx.compose.runtime.withFrameNanos { }
+            formScroll.scrollTo(formScroll.maxValue)
+            revealLastItem = false
+        }
+    }
     var pendingItemRemoval by remember { mutableStateOf<Int?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -1785,7 +1665,7 @@ fun NewRoutineBottomSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(formScroll)
         ) {
             Text(
                 text = tr("routine_new"),
@@ -1891,7 +1771,7 @@ fun NewRoutineBottomSheet(
             }
 
             Button(
-                onClick = { items.add("") },
+                onClick = { items.add(""); revealLastItem = true },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(12.dp),
@@ -2261,25 +2141,17 @@ fun DiaryScreen(
     entries: List<DiaryEntry>,
     diaryKey: SecretKeySpec?,
     hasPinConfigured: Boolean,
-    onConfigurePin: (String) -> Unit,
-    onUnlock: (String) -> Boolean,
+    onPinComplete: (String) -> Unit,
     onLock: () -> Unit,
     onOpenChangePin: () -> Unit,
-    onAddEntry: (String) -> Unit,
+    onAddEntry: (String) -> Boolean,
     onDeleteEntry: (DiaryEntry) -> Unit,
     tr: (String) -> String
 ) {
     if (diaryKey == null) {
         DiaryPinUnlockView(
             hasPinConfigured = hasPinConfigured,
-            onPinComplete = { pin ->
-                if (!hasPinConfigured) {
-                    onConfigurePin(pin)
-                    true
-                } else {
-                    onUnlock(pin)
-                }
-            },
+            onPinComplete = onPinComplete,
             tr = tr
         )
     } else {
@@ -2337,8 +2209,7 @@ fun DiaryScreen(
 
             Button(
                 onClick = {
-                    if (entryText.isNotBlank()) {
-                        onAddEntry(entryText)
+                    if (entryText.isNotBlank() && onAddEntry(entryText)) {
                         entryText = ""
                     }
                 },
@@ -2365,9 +2236,9 @@ fun DiaryScreen(
                     items(entries, key = { it.id }) { entry ->
                         val decrypted = remember(entry.cipherText, diaryKey) {
                             try {
-                                CryptoHelper.decrypt(entry.cipherText, entry.iv, diaryKey)
+                                DiaryVault.decrypt(entry, diaryKey)
                             } catch (_: Exception) {
-                                ""
+                                tr("diary_error")
                             }
                         }
 
@@ -2413,14 +2284,13 @@ fun DiaryScreen(
 @Composable
 fun DiaryPinUnlockView(
     hasPinConfigured: Boolean,
-    onPinComplete: (String) -> Boolean,
+    onPinComplete: (String) -> Unit,
     tr: (String) -> String
 ) {
     var pin by remember { mutableStateOf("") }
     var tempPinForSetup by remember { mutableStateOf<String?>(null) }
     var isConfirmingSetup by remember { mutableStateOf(false) }
-    val shakeOffset = remember { Animatable(0f) }
-    val coroutineScope = rememberCoroutineScope()
+    var mismatch by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -2454,8 +2324,7 @@ fun DiaryPinUnlockView(
         Spacer(modifier = Modifier.height(24.dp))
 
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.offset { IntOffset(shakeOffset.value.roundToInt(), 0) }
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (pin.isEmpty()) {
                 repeat(4) {
@@ -2480,6 +2349,7 @@ fun DiaryPinUnlockView(
 
         Spacer(modifier = Modifier.height(36.dp))
 
+        if (mismatch) Text(tr("diary_pin_mismatch"), color = MaterialTheme.colorScheme.error)
         val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "✓", "0", "⌫")
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
@@ -2493,65 +2363,28 @@ fun DiaryPinUnlockView(
                         .size(64.dp)
                         .clip(CircleShape)
                         .clickable {
-                            if (key == "⌫") {
-                                if (pin.isNotEmpty()) pin = pin.dropLast(1)
-                            } else if (key == "✓") {
-                                if (pin.length in 4..12) {
-                                    if (!hasPinConfigured) {
-                                        if (!isConfirmingSetup) {
+                            mismatch = false
+                            when (key) {
+                                "⌫" -> pin = pin.dropLast(1)
+                                "✓" -> {
+                                    when {
+                                        pin.length !in 4..12 -> mismatch = true
+                                        hasPinConfigured -> onPinComplete(pin)
+                                        !isConfirmingSetup -> {
                                             tempPinForSetup = pin
                                             pin = ""
                                             isConfirmingSetup = true
-                                        } else {
-                                            if (pin == tempPinForSetup) {
-                                                onPinComplete(pin)
-                                            } else {
-                                                coroutineScope.launch {
-                                                    shakeOffset.animateTo(
-                                                        targetValue = 0f,
-                                                        animationSpec = keyframes {
-                                                            durationMillis = 350
-                                                            -18f at 50
-                                                            18f at 100
-                                                            -12f at 150
-                                                            12f at 200
-                                                            -6f at 250
-                                                            6f at 300
-                                                            0f at 350
-                                                        }
-                                                    )
-                                                    pin = ""
-                                                    isConfirmingSetup = false
-                                                    tempPinForSetup = null
-                                                }
-                                            }
                                         }
-                                    } else {
-                                        val success = onPinComplete(pin)
-                                        if (!success) {
-                                            coroutineScope.launch {
-                                                shakeOffset.animateTo(
-                                                    targetValue = 0f,
-                                                    animationSpec = keyframes {
-                                                        durationMillis = 350
-                                                        -18f at 50
-                                                        18f at 100
-                                                        -12f at 150
-                                                        12f at 200
-                                                        -6f at 250
-                                                        6f at 300
-                                                        0f at 350
-                                                    }
-                                                )
-                                                pin = ""
-                                            }
+                                        pin == tempPinForSetup -> onPinComplete(pin)
+                                        else -> {
+                                            pin = ""
+                                            tempPinForSetup = null
+                                            isConfirmingSetup = false
+                                            mismatch = true
                                         }
                                     }
                                 }
-                            } else {
-                                if (pin.length < 12) {
-                                    pin += key
-                                }
+                                else -> if (pin.length < 12) pin += key
                             }
                         },
                     color = if (key == "✓") DiaryColor else MaterialTheme.colorScheme.surface,
@@ -2580,9 +2413,10 @@ fun DiaryPinUnlockView(
 @Composable
 fun ChangePinBottomSheet(
     onDismiss: () -> Unit,
-    onChangePin: (String) -> Unit,
+    onChangePin: (String, String) -> Unit,
     tr: (String) -> String
 ) {
+    var currentPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
@@ -2598,15 +2432,26 @@ fun ChangePinBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(24.dp)
+                .verticalScroll(rememberScrollState())
         ) {
             Text(tr("diary_change_pin"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(14.dp))
-
+            OutlinedTextField(
+                value = currentPin,
+                onValueChange = { currentPin = it.filter { c -> c in '0'..'9' }.take(12); isError = false },
+                label = { Text(tr("diary_current")) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = newPin,
                 onValueChange = {
                     if (it.length <= 12) {
-                        newPin = it.filter { ch -> ch.isDigit() }
+                        newPin = it.filter { ch -> ch in '0'..'9' }
                         isError = false
                     }
                 },
@@ -2624,7 +2469,7 @@ fun ChangePinBottomSheet(
                 value = confirmPin,
                 onValueChange = {
                     if (it.length <= 12) {
-                        confirmPin = it.filter { ch -> ch.isDigit() }
+                        confirmPin = it.filter { ch -> ch in '0'..'9' }
                         isError = false
                     }
                 },
@@ -2649,8 +2494,8 @@ fun ChangePinBottomSheet(
 
             Button(
                 onClick = {
-                    if (newPin.length in 4..12 && newPin == confirmPin) {
-                        onChangePin(newPin)
+                    if (currentPin.length in 4..12 && newPin.length in 4..12 && newPin == confirmPin) {
+                        onChangePin(currentPin, newPin)
                     } else {
                         isError = true
                     }
@@ -3771,7 +3616,7 @@ fun CounterScreen(
                                     Row(modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(item.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-                                            Text("${tr("counter_total")}: ${item.total}", style = MaterialTheme.typography.labelMedium, color = CounterColor)
+                                            Text("${tr("counter_total")}: ${item.total.counterText()}", style = MaterialTheme.typography.labelMedium, color = CounterColor)
                                         }
                                         IconButton(onClick = { onDeleteItem(group.id, item.id) }) {
                                             Icon(Icons.Default.Close, contentDescription = tr("common_delete"), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f), modifier = Modifier.size(18.dp))
@@ -3823,51 +3668,98 @@ fun CounterAmountBottomSheet(
     item: CounterItem,
     onDismiss: () -> Unit,
     onDeleteEntry: (String) -> Unit,
-    onAdd: (Long) -> Unit,
+    onAdd: (BigDecimal) -> Unit,
     tr: (String) -> String
 ) {
-    var amountText by remember { mutableStateOf("") }
+    var field by remember(item.id) { mutableStateOf(TextFieldValue()) }
+    val amountText = field.text
+    val amount = parseCounterAmount(amountText)
+    val subtract = amountText.trimStart().startsWith("-")
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    fun submit() {
-        val amount = amountText.toLongOrNull()
-        if (amount != null && amount > 0L) onAdd(amount)
-    }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surface, modifier = Modifier.imePadding()) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(bottom = 28.dp)) {
-            Text(item.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text("${tr("counter_total")}: ${item.total}", style = MaterialTheme.typography.titleMedium, color = CounterColor, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(14.dp))
-            OutlinedTextField(
-                value = amountText,
-                onValueChange = { amountText = it.filter(Char::isDigit) },
-                label = { Text(tr("counter_amount")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submit() })
-            )
-            Spacer(Modifier.height(14.dp))
-            Text(tr("counter_history"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-            if (item.entries.isEmpty()) {
-                Text(tr("counter_no_history"), modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f))
-            } else {
-                item.entries.take(6).forEach { entry ->
-                    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${entry.date.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault()))} ${entry.time}", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
-                        Text("+${entry.amount}", style = MaterialTheme.typography.bodyMedium, color = CounterColor, fontWeight = FontWeight.Bold)
-                        IconButton(onClick = { onDeleteEntry(entry.id) }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = tr("common_delete"), tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.imePadding()
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                Text(item.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("${tr("counter_total")}: ${item.total.counterText()}",
+                    style = MaterialTheme.typography.titleMedium, color = CounterColor, fontWeight = FontWeight.Bold)
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    listOf(false, true).forEach { negative ->
+                        val selected = subtract == negative
+                        Button(
+                            onClick = {
+                                val magnitude = amountText.trim().removePrefix("+").removePrefix("-")
+                                val signed = if (negative) "-$magnitude" else magnitude
+                                field = TextFieldValue(signed, selection = TextRange(signed.length))
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (selected) CounterColor else CounterColor.copy(alpha = 0.12f),
+                                contentColor = if (selected) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        ) {
+                            Text(if (negative) "− " + tr("counter_subtract") else "+ " + tr("counter_increase"))
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Button(onClick = { submit() }, enabled = (amountText.toLongOrNull() ?: 0L) > 0L, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = CounterColor)) {
-                Text(tr("counter_add_amount"), color = Color.White, fontWeight = FontWeight.Bold)
+            item {
+                OutlinedTextField(
+                    value = field,
+                    onValueChange = { if (it.text.length <= 64) field = it.copy(text = it.text.replace('−', '-')) },
+                    label = { Text(tr("counter_amount")) },
+                    placeholder = { Text("1.1 / 1,1") },
+                    singleLine = true,
+                    isError = amount == null && amountText !in listOf("", "-", "+"),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { amount?.let(onAdd) }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (amount != null) {
+                item {
+                    Text("${item.total.counterText()}  ${amount.counterText(signed = true)}  =  ${(item.total + amount).counterText()}",
+                        fontWeight = FontWeight.SemiBold)
+                }
+            }
+            item {
+                Button(
+                    onClick = { amount?.let(onAdd) },
+                    enabled = amount != null,
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = CounterColor)
+                ) {
+                    Text(tr("common_save"), fontWeight = FontWeight.Bold)
+                }
+            }
+            item { Text(tr("counter_history"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold) }
+            if (item.entries.isEmpty()) {
+                item { Text(tr("counter_no_history"), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)) }
+            }
+            items(item.entries, key = { it.id }) { entry ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${entry.date.format(DateTimeFormatter.ofPattern("d MMM yyyy", Locale.getDefault()))} ${entry.time}",
+                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    Text(entry.amount.counterText(signed = true), modifier = Modifier.weight(1f),
+                        textAlign = TextAlign.End, fontWeight = FontWeight.Bold,
+                        color = if (entry.amount.signum() < 0) MaterialTheme.colorScheme.error else CounterColor)
+                    IconButton(onClick = { onDeleteEntry(entry.id) }) {
+                        Icon(Icons.Default.Close, contentDescription = tr("common_delete"), tint = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         }
     }
 }
-

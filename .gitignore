@@ -2,3 +2,11 @@
 build/
 .gradle/
 local.properties
+*.p12
+*.jks
+*.keystore
+*.pk8
+*.key
+*.idsig
+*-password.txt
+keystore.properties
