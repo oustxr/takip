@@ -13,7 +13,7 @@ class RoutineListTest {
 
     @Test fun lastRowRemainsReachableAndCanBeChecked() {
         val rows = List(100) { RoutineItem(text = "Task ${it + 1}") }
-        var state by mutableStateOf(Routine(title = "Tasks", items = rows))
+        var state by mutableStateOf(Routine(title = "Tasks", dateType = RoutineDateType.NONE, items = rows))
         compose.setContent {
             RoutineDetailBottomSheet(
                 routine = state,
