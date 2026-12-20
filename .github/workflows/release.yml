@@ -1,0 +1,67 @@
+name: Publish signed APK
+
+on:
+  push:
+    branches: [main]
+    paths: [releases/current.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: takip-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Fetch the locally signed, tested APK and verify its digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag releases/current.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -s "releases/$tag.md"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Refusing to overwrite it."
+            exit 1
+          fi
+          digest=$(jq -er .sha256 releases/current.json)
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "$digest  Takip.apk" > Takip.apk.sha256
+          blob=$(jq -er .blob releases/current.json)
+          [[ "$blob" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/$blob" \
+            -H 'Accept: application/vnd.github.raw+json' > Takip.apk
+          test "$(git hash-object Takip.apk)" = "$blob"
+          sha256sum -c Takip.apk.sha256
+      - name: Verify package, version and official certificate
+        run: |
+          set -euo pipefail
+          if [ ! -x "$ANDROID_HOME/build-tools/34.0.0/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0"
+          fi
+          bash scripts/verify-release.sh Takip.apk
+          info=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging Takip.apk)
+          grep -F "versionName='${TAG#v}'" <<< "$info"
+          grep -F "versionName = \"${TAG#v}\"" app/build.gradle.kts
+      - name: Create a new release with the matching source tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" Takip.apk Takip.apk.sha256 \
+            --target "$GITHUB_SHA" --title "Takip $TAG" --notes-file "releases/$TAG.md"

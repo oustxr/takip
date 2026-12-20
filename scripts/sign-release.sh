@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 "$tools/zipalign" -p -f 4 "$input" "$work/aligned.apk"
 "$tools/apksigner" sign --ks "$TAKIP_KEYSTORE" --ks-type PKCS12 \
   --ks-key-alias "${TAKIP_ALIAS:-takip}" --ks-pass "file:$TAKIP_PASSWORD_FILE" \
-  --key-pass "file:$TAKIP_PASSWORD_FILE" --out "$work/Takip.apk" "$work/aligned.apk"
+  --out "$work/Takip.apk" "$work/aligned.apk"
 "$tools/apksigner" verify --verbose --print-certs "$work/Takip.apk"
 "$tools/zipalign" -c -p 4 "$work/Takip.apk"
 cp "$work/Takip.apk" "$out"
