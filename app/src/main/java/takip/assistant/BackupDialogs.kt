@@ -150,7 +150,9 @@ internal fun BackupDialogs(
                 Row {
                     TextButton(enabled = !diary.busy, onClick = {
                         dismiss()
-                        load.launch(arrayOf("application/json", "text/*"))
+                        // Some document providers report copied JSON files as generic binary data.
+                        // BackupManager validates size, format and version before any restore.
+                        load.launch(arrayOf("*/*"))
                     }) { Text(tr("backup_import")) }
                     TextButton(onClick = ::dismiss) { Text(tr("common_cancel")) }
                 }
