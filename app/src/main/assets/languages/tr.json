@@ -121,6 +121,8 @@
     "backup_legacy": "Eski yedekler parola korumalı değildir. Yalnızca kendi oluşturduğun dosyaları aç.",
     "backup_hint": "Yedek parolası en az 12 karakter olmalı. Bu parola günlük PIN'inden ayrıdır ve unutulursa kurtarılamaz.",
     "backup_password": "Yedek parolası",
+    "backup_length": "Yedek parolası 12–256 karakter olmalı.",
+    "backup_mismatch": "Parolalar eşleşmiyor.",
     "backup_repeat": "Parolayı tekrarla"
   }
 }

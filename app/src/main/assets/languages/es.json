@@ -121,6 +121,8 @@
     "backup_legacy": "Las copias antiguas no tienen contraseña. Restaura solo archivos creados por ti.",
     "backup_hint": "Usa al menos 12 caracteres. La contraseña es distinta del PIN del diario y no se puede recuperar.",
     "backup_password": "Contraseña de la copia",
+    "backup_length": "Usa de 12 a 256 caracteres.",
+    "backup_mismatch": "Las contraseñas no coinciden.",
     "backup_repeat": "Repite la contraseña"
   }
 }

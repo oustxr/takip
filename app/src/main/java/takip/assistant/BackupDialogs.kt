@@ -13,7 +13,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -91,6 +94,11 @@ internal fun BackupDialogs(
         val legacy = file?.optInt("version") == 1
         var password by remember { mutableStateOf("") }
         var repeat by remember { mutableStateOf("") }
+        val passwordFocus = remember { FocusRequester() }
+        val repeatFocus = remember { FocusRequester() }
+        var submitted by remember { mutableStateOf(false) }
+        val invalidLength = exporting && password.length !in 12..256
+        val mismatch = exporting && !invalidLength && repeat != password
         AlertDialog(
             properties = secure,
             onDismissRequest = ::dismiss,
@@ -102,15 +110,28 @@ internal fun BackupDialogs(
                         Text(tr("backup_legacy"))
                     } else {
                         Text(tr("backup_hint"))
-                        SecretField(password, tr("backup_password")) { password = it }
-                        if (exporting) SecretField(repeat, tr("backup_repeat")) { repeat = it }
+                        SecretField(password, tr("backup_password"), passwordFocus,
+                            next = exporting, error = submitted && invalidLength) { password = it }
+                        if (exporting) SecretField(repeat, tr("backup_repeat"), repeatFocus,
+                            error = submitted && mismatch) { repeat = it }
                     }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = legacy || (password.length >= 12 && (!exporting || repeat == password)),
+                    enabled = exporting || legacy || password.length in 12..256,
                     onClick = {
+                        if (invalidLength || mismatch) {
+                            submitted = true
+                            if (invalidLength) {
+                                passwordFocus.requestFocus()
+                                toast("backup_length")
+                            } else {
+                                repeatFocus.requestFocus()
+                                toast(if (repeat.isEmpty()) "backup_repeat" else "backup_mismatch")
+                            }
+                            return@TextButton
+                        }
                         val pass = password
                         if (file == null) {
                             if (diary.configured && diary.key == null) {
@@ -142,8 +163,14 @@ internal fun BackupDialogs(
             title = { Text(tr("backup_title")) },
             text = { Text(tr("backup_description")) },
             confirmButton = {
-                TextButton(enabled = diary.ready && !diary.busy, onClick = {
-                    if (diary.configured && diary.key == null) toast("backup_unlock") else exporting = true
+                if (diary.busy) {
+                    CircularProgressIndicator(Modifier.size(24.dp))
+                } else TextButton(onClick = {
+                    when {
+                        !diary.ready -> toast("diary_error")
+                        diary.configured && diary.key == null -> toast("backup_unlock")
+                        else -> exporting = true
+                    }
                 }) { Text(tr("backup_export")) }
             },
             dismissButton = {
@@ -162,14 +189,25 @@ internal fun BackupDialogs(
 }
 
 @Composable
-private fun SecretField(value: String, label: String, change: (String) -> Unit) {
+private fun SecretField(
+    value: String,
+    label: String,
+    focus: FocusRequester,
+    next: Boolean = false,
+    error: Boolean = false,
+    change: (String) -> Unit
+) {
     OutlinedTextField(
         value = value,
-        onValueChange = { if (it.length <= 256) change(it) },
+        onValueChange = change,
         label = { Text(label) },
+        isError = error,
         visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            imeAction = if (next) ImeAction.Next else ImeAction.Done
+        ),
         singleLine = true,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth().focusRequester(focus)
     )
 }

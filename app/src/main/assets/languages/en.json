@@ -121,6 +121,8 @@
     "backup_legacy": "Legacy backups have no password protection. Only restore files you created.",
     "backup_hint": "Use at least 12 characters. The backup password is separate from the diary PIN and cannot be recovered.",
     "backup_password": "Backup password",
+    "backup_length": "Use 12–256 characters.",
+    "backup_mismatch": "Passwords do not match.",
     "backup_repeat": "Repeat password"
   }
 }

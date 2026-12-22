@@ -121,6 +121,8 @@
     "backup_legacy": "Alte Sicherungen haben keinen Passwortschutz. Nur eigene Dateien wiederherstellen.",
     "backup_hint": "Mindestens 12 Zeichen. Das Passwort ist unabhängig von der Tagebuch-PIN und kann nicht wiederhergestellt werden.",
     "backup_password": "Sicherungspasswort",
+    "backup_length": "Verwende 12–256 Zeichen.",
+    "backup_mismatch": "Die Passwörter stimmen nicht überein.",
     "backup_repeat": "Passwort wiederholen"
   }
 }
